@@ -10,7 +10,8 @@ from sneeze import runlog
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows CRT")
 
 
-def test_retry_transient_sharing_violation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("code", [5, 32, 33])
+def test_retry_transient_sharing_violation(tmp_path, monkeypatch, code):
     replace = os.replace
     attempts = 0
 
@@ -19,7 +20,7 @@ def test_retry_transient_sharing_violation(tmp_path, monkeypatch):
         attempts += 1
         if attempts == 1:
             error = PermissionError("sharing violation")
-            error.winerror = 32
+            error.winerror = code
             raise error
         replace(*args)
 

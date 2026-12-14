@@ -74,6 +74,32 @@ def test_update_preserves_unreadable_history(tmp_path, monkeypatch, action):
     assert not (tmp_path / "sne-air.json.lock").exists()
 
 
+def test_history_skips_unreadable_host(tmp_path):
+    path = tmp_path / "valid.json"
+    path.write_text(f"[{_make_instance('ok').dump_json()}]", encoding="utf-8")
+    # Opening a directory as a file fails on both Windows and POSIX.
+    assert [i.command for i in load_run_instances([tmp_path, path])] == ["ok"]
+
+
+@pytest.mark.parametrize("action", ["append", "repair"])
+def test_recover_invalid_utf8(tmp_path, action):
+    path = tmp_path / "sne-air.json"
+    original = (
+        f"[{_make_instance('previous').dump_json()}]".encode() + b"\xff"
+    )
+    path.write_bytes(original)
+    with pytest.raises(RunLogCorruptionError):
+        load_run_instances([path])
+    expected = ["previous"]
+    if action == "append":
+        append_run_instance(_make_instance("next"), "air", str(tmp_path))
+        expected.append("next")
+    else:
+        assert repair_run_log(str(path)) == 1
+    assert (tmp_path / "sne-air.json.corrupt").read_bytes() == original
+    assert [i.command for i in load_run_instances([path])] == expected
+
+
 def test_update_preserves_history_on_replace_failure(tmp_path, monkeypatch):
     path = tmp_path / "sne-air.json"
     path.write_bytes(b"[]")

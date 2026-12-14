@@ -1058,14 +1058,15 @@ def _write_json_array_atomic(path, entry_jsons):
             handle.flush()
             os.fsync(handle.fileno())
         # Windows readers may briefly hold a handle without FILE_SHARE_DELETE.
-        for attempt in range(5):
+        deadline = time.monotonic() + min(1.0, _LOCK_TIMEOUT_S)
+        while True:
             try:
                 os.replace(tmp_path, path)
                 break
             except OSError as err:
                 if (
-                    getattr(err, "winerror", None) not in (32, 33)
-                    or attempt == 4
+                    getattr(err, "winerror", None) not in (5, 32, 33)
+                    or time.monotonic() >= deadline
                 ):
                     raise
                 time.sleep(_LOCK_POLL_INTERVAL_S)
@@ -1118,6 +1119,14 @@ def _run_log_update(path):
         raise RunLogError(f"could not update run log {path}: {err}") from err
 
 
+def _read_for_update(path):
+    try:
+        return load_run_instances([path], require_read=True)
+    except RunLogCorruptionError:
+        _backup_corrupted_run_log(path)
+        return load_run_instances([path], strict=False, require_read=True)
+
+
 def _append_json_list(path, entry_json):
     entry = entry_json.strip()
     if not entry:
@@ -1129,11 +1138,7 @@ def _append_json_list(path, entry_json):
         except FileNotFoundError:
             size = 0
         if size:
-            try:
-                instances = load_run_instances([path], strict=True)
-            except RunLogCorruptionError:
-                _backup_corrupted_run_log(path)
-                instances = load_run_instances([path], strict=False)
+            instances = _read_for_update(path)
             existing_entries = [inst.dump_json() for inst in instances]
         existing_entries.append(entry)
         _write_json_array_atomic(path, existing_entries)
@@ -1147,7 +1152,7 @@ def repair_run_log(path):
     except OSError as err:
         raise RunLogError(f"could not inspect run log {path}: {err}") from err
     with _run_log_update(path):
-        instances = load_run_instances([path], strict=False)
+        instances = _read_for_update(path)
         _write_json_array_atomic(
             path, [inst.dump_json() for inst in instances]
         )
@@ -1251,17 +1256,19 @@ def list_run_log_paths(hostnames=None, all_hosts=False, run_dir=None):
     return [get_run_log_path(hostname=host, run_dir=base) for host in hosts]
 
 
-def load_run_instances(paths, strict=True):
+def load_run_instances(paths, strict=True, *, require_read=False):
     instances = []
     for path in paths:
         try:
-            with open(path, encoding="utf-8") as handle:
+            errors = "strict" if strict else "replace"
+            with open(path, encoding="utf-8", errors=errors) as handle:
                 text = handle.read()
-        except FileNotFoundError:
-            continue
-        except (OSError, UnicodeDecodeError) as err:
-            # Append and repair both rewrite the entire file. Never treat
-            # an unreadable history as though it contained zero entries.
+        except UnicodeDecodeError as err:
+            raise RunLogCorruptionError(path, str(err)) from err
+        except OSError as err:
+            # History can skip inaccessible hosts. Rewrites must fail closed.
+            if not require_read:
+                continue
             raise RunLogError(
                 f"could not read run log {path}: {err}"
             ) from err
