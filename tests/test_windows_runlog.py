@@ -74,6 +74,29 @@ def test_lock_can_disappear_during_access_denial(tmp_path, monkeypatch):
     assert calls == 2
 
 
+@pytest.mark.parametrize("visible", [False, True])
+def test_persistent_access_denial(tmp_path, monkeypatch, visible):
+    def deny(*args):
+        raise PermissionError(errno.EACCES, "permission denied")
+
+    elapsed = 0
+
+    def advance(_):
+        nonlocal elapsed
+        elapsed += 1
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", deny)
+        patch.setattr(os.path, "lexists", lambda _: visible)
+        patch.setattr(runlog, "_LOCK_TIMEOUT_S", 5)
+        patch.setattr(runlog.time, "monotonic", lambda: elapsed)
+        patch.setattr(runlog.time, "sleep", advance)
+        with pytest.raises(runlog.RunLogError) as caught:
+            runlog._acquire_run_log_lock(tmp_path / "history.json")
+    assert ("timed out" in str(caught.value)) is visible
+    assert elapsed == (5 if visible else 1)
+
+
 def test_process_exit_releases_lock(tmp_path):
     path = tmp_path / "runs.json"
     subprocess.run(
