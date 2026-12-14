@@ -911,6 +911,7 @@ def _acquire_windows_run_log_lock(path):
     os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_TEMPORARY
     deadline = time.monotonic() + _LOCK_TIMEOUT_S
+    denied_since = None
     while True:
         try:
             fd = os.open(lock_path, flags, 0o600)
@@ -920,6 +921,15 @@ def _acquire_windows_run_log_lock(path):
                 raise RunLogError(
                     f"failed to create run log lock: {lock_path}: {err}"
                 ) from err
+            if err.errno == errno.EACCES and not os.path.lexists(lock_path):
+                if denied_since is None:
+                    denied_since = time.monotonic()
+                elif time.monotonic() - denied_since >= 1.0:
+                    raise RunLogError(
+                        f"failed to create run log lock: {lock_path}: {err}"
+                    ) from err
+            else:
+                denied_since = None
             if time.monotonic() >= deadline:
                 raise RunLogError(
                     f"timed out acquiring run log lock: {lock_path}: {err}. "
@@ -1127,10 +1137,7 @@ def _read_for_update(path):
         recovered = load_run_instances(
             [path], strict=False, require_read=True
         )
-        if not recovered:
-            # The parser may have stopped at a damaged array separator.
-            # Never replace the original with an empty recovered history.
-            raise
+        # Preserve the exact original, even if no entry was salvageable.
         _backup_corrupted_run_log(path)
         return recovered
 
@@ -1177,12 +1184,18 @@ def _load_json_fragments(text):
             pos += 1
         if pos >= size:
             break
-        if text[pos] == "]":
+        # Only the recovery parser sees replacement bytes between records.
+        if text[pos] in "]\ufffd":
             pos += 1
             continue
         try:
             value, pos = decoder.raw_decode(text, pos)
         except json.JSONDecodeError:
+            # A truncated array can still hold complete run records. Parse
+            # them individually, retaining normal validation for each one.
+            if text[pos] == "[":
+                pos += 1
+                continue
             break
         values.append(value)
     return values

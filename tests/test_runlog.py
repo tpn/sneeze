@@ -101,17 +101,35 @@ def test_recover_invalid_utf8(tmp_path, action):
 
 
 @pytest.mark.parametrize("action", ["append", "repair"])
-def test_update_refuses_empty_recovery(tmp_path, action):
+def test_update_recovers_both_sides_of_bad_separator(tmp_path, action):
     path = tmp_path / "sne-air.json"
     item = _make_instance("previous").dump_json().encode()
     original = b"[" + item + b",\xff" + item + b"]"
     path.write_bytes(original)
-    with pytest.raises(RunLogCorruptionError):
-        if action == "append":
-            append_run_instance(_make_instance("next"), "air", str(tmp_path))
-        else:
-            repair_run_log(str(path))
-    assert path.read_bytes() == original
+    expected = ["previous", "previous"]
+    if action == "append":
+        append_run_instance(_make_instance("next"), "air", str(tmp_path))
+        expected.append("next")
+    else:
+        assert repair_run_log(str(path)) == 2
+    assert [i.command for i in load_run_instances([path])] == expected
+    assert (tmp_path / "sne-air.json.corrupt").read_bytes() == original
+
+
+@pytest.mark.parametrize("original", [b"[", b"garbage", b"[{}]"])
+def test_update_backs_up_unrecoverable_log(tmp_path, original):
+    path = tmp_path / "sne-air.json"
+    path.write_bytes(original)
+    append_run_instance(_make_instance("next"), "air", str(tmp_path))
+    assert [i.command for i in load_run_instances([path])] == ["next"]
+    assert (tmp_path / "sne-air.json.corrupt").read_bytes() == original
+
+
+def test_repair_salvages_complete_records_in_truncated_array(tmp_path):
+    path = tmp_path / "sne-air.json"
+    path.write_text("[" + _make_instance("ok").dump_json() + ",{")
+    assert repair_run_log(str(path)) == 1
+    assert [i.command for i in load_run_instances([path])] == ["ok"]
 
 
 def test_repair_empty_log_without_corrupt_backup(tmp_path):
