@@ -434,6 +434,9 @@ def _mark_run_log_lock_rollback_blocked(fd, candidate_path):
 
 
 def _fsync_parent_directory(path):
+    if os.name == "nt":
+        # The Windows CRT cannot open a directory with os.open().
+        return
     directory = os.path.dirname(path) or "."
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     fd = os.open(directory, flags)
@@ -894,7 +897,41 @@ def _acquire_compatibility_run_log_lock(path, owner_token, deadline):
         raise
 
 
+@dataclass
+class _WindowsRunLogLock:
+    fd: int
+
+
+def _acquire_windows_run_log_lock(path):
+    # Share the compatibility lock name with POSIX writers. Exclusive
+    # creation never follows an existing link. Delete-on-close also
+    # releases the lock if Windows terminates the process.
+    lock_path = _run_log_lock_path(path)
+    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_TEMPORARY
+    deadline = time.monotonic() + _LOCK_TIMEOUT_S
+    while True:
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError as err:
+            if err.errno != errno.EEXIST and not (
+                err.errno == errno.EACCES and os.path.lexists(lock_path)
+            ):
+                raise RunLogError(
+                    f"failed to create run log lock: {lock_path}: {err}"
+                ) from err
+            if time.monotonic() >= deadline:
+                raise RunLogError(
+                    f"timed out acquiring run log lock: {lock_path}"
+                ) from err
+            time.sleep(_LOCK_POLL_INTERVAL_S)
+        else:
+            return _WindowsRunLogLock(fd)
+
+
 def _acquire_run_log_lock(path):
+    if os.name == "nt":
+        return _acquire_windows_run_log_lock(path)
     if fcntl is None:
         raise RunLogError(
             "run log locking requires POSIX fcntl support on this platform"
@@ -980,6 +1017,9 @@ def _acquire_run_log_lock(path):
 
 def _release_run_log_lock(lock):
     if not lock:
+        return
+    if isinstance(lock, _WindowsRunLogLock):
+        os.close(lock.fd)
         return
     try:
         try:

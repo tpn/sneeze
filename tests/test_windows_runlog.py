@@ -1,0 +1,75 @@
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from sneeze import runlog
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows CRT")
+
+
+def test_competing_writers(tmp_path):
+    def write(index):
+        runlog.CommandRunContext(
+            ["sne", str(index)], command=str(index), repo_root=None
+        ).finish(0)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runlog, "SNEEZE_RUN_DIR", str(tmp_path))
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(write, range(12)))
+        path = runlog.get_run_log_path()
+        entries = runlog.load_run_instances([path])
+        assert sorted(int(e.command) for e in entries) == list(range(12))
+
+
+def test_legacy_lock_is_respected(tmp_path, monkeypatch):
+    path = tmp_path / "runs.json"
+    lock = tmp_path / "runs.json.lock"
+    lock.write_text("busy")
+    monkeypatch.setattr(runlog, "_LOCK_TIMEOUT_S", 0)
+    with pytest.raises(runlog.RunLogError, match="timed out"):
+        runlog._acquire_run_log_lock(path)
+    assert lock.read_text() == "busy"
+
+
+def test_process_exit_releases_lock(tmp_path):
+    path = tmp_path / "runs.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys; from sneeze import runlog; "
+            "lock = runlog._acquire_run_log_lock(sys.argv[1]); os._exit(0)",
+            str(path),
+        ],
+        check=True,
+    )
+    assert not (tmp_path / "runs.json.lock").exists()
+    held = runlog._acquire_run_log_lock(path)
+    runlog._release_run_log_lock(held)
+
+
+def test_competing_processes(tmp_path):
+    code = """
+import sys
+from sneeze import runlog
+runlog.SNEEZE_RUN_DIR = sys.argv[1]
+for i in range(5):
+    name = sys.argv[2] + str(i)
+    runlog.CommandRunContext(
+        ["sne", name], command=name, repo_root=None
+    ).finish(0)
+"""
+    writers = [
+        subprocess.Popen([sys.executable, "-c", code, str(tmp_path), name])
+        for name in "abcd"
+    ]
+    assert [p.wait(timeout=45) for p in writers] == [0] * 4
+    path = runlog.get_run_log_path(run_dir=str(tmp_path))
+    entries = runlog.load_run_instances([path])
+    assert sorted(e.command for e in entries) == [
+        f"{name}{i}" for name in "abcd" for i in range(5)
+    ]
