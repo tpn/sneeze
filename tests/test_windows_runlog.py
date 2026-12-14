@@ -1,3 +1,4 @@
+import errno
 import os
 import subprocess
 import sys
@@ -51,9 +52,26 @@ def test_legacy_lock_is_respected(tmp_path, monkeypatch):
     lock = tmp_path / "runs.json.lock"
     lock.write_text("busy")
     monkeypatch.setattr(runlog, "_LOCK_TIMEOUT_S", 0)
-    with pytest.raises(runlog.RunLogError, match="timed out"):
+    with pytest.raises(runlog.RunLogError, match="timed out.*no writer"):
         runlog._acquire_run_log_lock(path)
     assert lock.read_text() == "busy"
+
+
+def test_lock_can_disappear_during_access_denial(tmp_path, monkeypatch):
+    real_open = os.open
+    calls = 0
+
+    def open_after_release(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise PermissionError(errno.EACCES, "delete pending")
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_after_release)
+    held = runlog._acquire_run_log_lock(tmp_path / "history.json")
+    runlog._release_run_log_lock(held)
+    assert calls == 2
 
 
 def test_process_exit_releases_lock(tmp_path):

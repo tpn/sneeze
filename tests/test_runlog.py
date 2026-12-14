@@ -100,6 +100,28 @@ def test_recover_invalid_utf8(tmp_path, action):
     assert [i.command for i in load_run_instances([path])] == expected
 
 
+@pytest.mark.parametrize("action", ["append", "repair"])
+def test_update_refuses_empty_recovery(tmp_path, action):
+    path = tmp_path / "sne-air.json"
+    item = _make_instance("previous").dump_json().encode()
+    original = b"[" + item + b",\xff" + item + b"]"
+    path.write_bytes(original)
+    with pytest.raises(RunLogCorruptionError):
+        if action == "append":
+            append_run_instance(_make_instance("next"), "air", str(tmp_path))
+        else:
+            repair_run_log(str(path))
+    assert path.read_bytes() == original
+
+
+def test_repair_empty_log_without_corrupt_backup(tmp_path):
+    path = tmp_path / "sne-air.json"
+    path.touch()
+    assert repair_run_log(str(path)) == 0
+    assert not (tmp_path / "sne-air.json.corrupt").exists()
+    assert json.loads(path.read_text()) == []
+
+
 def test_update_preserves_history_on_replace_failure(tmp_path, monkeypatch):
     path = tmp_path / "sne-air.json"
     path.write_bytes(b"[]")

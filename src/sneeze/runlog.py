@@ -915,15 +915,16 @@ def _acquire_windows_run_log_lock(path):
         try:
             fd = os.open(lock_path, flags, 0o600)
         except OSError as err:
-            if err.errno != errno.EEXIST and not (
-                err.errno == errno.EACCES and os.path.lexists(lock_path)
-            ):
+            # A delete-pending lock can disappear between open and stat.
+            if err.errno not in (errno.EEXIST, errno.EACCES):
                 raise RunLogError(
                     f"failed to create run log lock: {lock_path}: {err}"
                 ) from err
             if time.monotonic() >= deadline:
                 raise RunLogError(
-                    f"timed out acquiring run log lock: {lock_path}"
+                    f"timed out acquiring run log lock: {lock_path}: {err}. "
+                    "Check permissions. Remove a leftover lock only after "
+                    "verifying that no writer is active."
                 ) from err
             time.sleep(_LOCK_POLL_INTERVAL_S)
         else:
@@ -1123,8 +1124,15 @@ def _read_for_update(path):
     try:
         return load_run_instances([path], require_read=True)
     except RunLogCorruptionError:
+        recovered = load_run_instances(
+            [path], strict=False, require_read=True
+        )
+        if not recovered:
+            # The parser may have stopped at a damaged array separator.
+            # Never replace the original with an empty recovered history.
+            raise
         _backup_corrupted_run_log(path)
-        return load_run_instances([path], strict=False, require_read=True)
+        return recovered
 
 
 def _append_json_list(path, entry_json):
@@ -1272,6 +1280,8 @@ def load_run_instances(paths, strict=True, *, require_read=False):
             raise RunLogError(
                 f"could not read run log {path}: {err}"
             ) from err
+        if require_read and not text.strip():
+            continue
         for index, item in enumerate(
             _iter_run_log_items(text, path=path, strict=strict),
             start=1,
