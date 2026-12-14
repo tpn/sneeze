@@ -55,6 +55,39 @@ def _versioned_lock_payload(owner_token, *, pid=None, **values):
     return payload
 
 
+@pytest.mark.parametrize("action", ["append", "repair"])
+def test_update_preserves_unreadable_history(tmp_path, monkeypatch, action):
+    path = tmp_path / "sne-air.json"
+    original = f"[{_make_instance('previous').dump_json()}]".encode()
+    path.write_bytes(original)
+
+    def deny_read(*args, **kwargs):
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr(runlog_module, "open", deny_read, raising=False)
+    with pytest.raises(RunLogError, match="sharing violation"):
+        if action == "append":
+            append_run_instance(_make_instance("next"), "air", str(tmp_path))
+        else:
+            repair_run_log(str(path))
+    assert path.read_bytes() == original
+    assert not (tmp_path / "sne-air.json.lock").exists()
+
+
+def test_update_preserves_history_on_replace_failure(tmp_path, monkeypatch):
+    path = tmp_path / "sne-air.json"
+    path.write_bytes(b"[]")
+
+    def deny_replace(*args):
+        raise PermissionError("denied replacement")
+
+    monkeypatch.setattr(os, "replace", deny_replace)
+    with pytest.raises(RunLogError, match="denied replacement"):
+        append_run_instance(_make_instance("next"), "air", str(tmp_path))
+    assert path.read_bytes() == b"[]"
+    assert not (tmp_path / "sne-air.json.lock").exists()
+
+
 def test_load_run_instances_reads_valid_json_array(tmp_path):
     path = tmp_path / "sne-air.json"
     instances = [

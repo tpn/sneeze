@@ -10,6 +10,26 @@ from sneeze import runlog
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows CRT")
 
 
+def test_retry_transient_sharing_violation(tmp_path, monkeypatch):
+    replace = os.replace
+    attempts = 0
+
+    def transient_replace(*args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            error = PermissionError("sharing violation")
+            error.winerror = 32
+            raise error
+        replace(*args)
+
+    monkeypatch.setattr(os, "replace", transient_replace)
+    monkeypatch.setattr(runlog, "SNEEZE_RUN_DIR", str(tmp_path))
+    runlog.CommandRunContext(["sne"], repo_root=None).finish(0)
+    assert attempts == 2
+    assert len(runlog.load_run_instances([runlog.get_run_log_path()])) == 1
+
+
 def test_competing_writers(tmp_path):
     def write(index):
         runlog.CommandRunContext(
