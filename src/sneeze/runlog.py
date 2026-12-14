@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -434,6 +435,9 @@ def _mark_run_log_lock_rollback_blocked(fd, candidate_path):
 
 
 def _fsync_parent_directory(path):
+    if os.name == "nt":
+        # The Windows CRT cannot open a directory with os.open().
+        return
     directory = os.path.dirname(path) or "."
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     fd = os.open(directory, flags)
@@ -894,7 +898,52 @@ def _acquire_compatibility_run_log_lock(path, owner_token, deadline):
         raise
 
 
+@dataclass
+class _WindowsRunLogLock:
+    fd: int
+
+
+def _acquire_windows_run_log_lock(path):
+    # Share the compatibility lock name with POSIX writers. Exclusive
+    # creation never follows an existing link. Delete-on-close also
+    # releases the lock if Windows terminates the process.
+    lock_path = _run_log_lock_path(path)
+    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_TEMPORARY
+    deadline = time.monotonic() + _LOCK_TIMEOUT_S
+    denied_since = None
+    while True:
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError as err:
+            # A delete-pending lock can disappear between open and stat.
+            if err.errno not in (errno.EEXIST, errno.EACCES):
+                raise RunLogError(
+                    f"failed to create run log lock: {lock_path}: {err}"
+                ) from err
+            if err.errno == errno.EACCES and not os.path.lexists(lock_path):
+                if denied_since is None:
+                    denied_since = time.monotonic()
+                elif time.monotonic() - denied_since >= 1.0:
+                    raise RunLogError(
+                        f"failed to create run log lock: {lock_path}: {err}"
+                    ) from err
+            else:
+                denied_since = None
+            if time.monotonic() >= deadline:
+                raise RunLogError(
+                    f"timed out acquiring run log lock: {lock_path}: {err}. "
+                    "Check permissions. Remove a leftover lock only after "
+                    "verifying that no writer is active."
+                ) from err
+            time.sleep(_LOCK_POLL_INTERVAL_S)
+        else:
+            return _WindowsRunLogLock(fd)
+
+
 def _acquire_run_log_lock(path):
+    if os.name == "nt":
+        return _acquire_windows_run_log_lock(path)
     if fcntl is None:
         raise RunLogError(
             "run log locking requires POSIX fcntl support on this platform"
@@ -981,6 +1030,9 @@ def _acquire_run_log_lock(path):
 def _release_run_log_lock(lock):
     if not lock:
         return
+    if isinstance(lock, _WindowsRunLogLock):
+        os.close(lock.fd)
+        return
     try:
         try:
             _unlink_run_log_lock_if_matches(
@@ -1016,7 +1068,19 @@ def _write_json_array_atomic(path, entry_jsons):
             handle.write("\n]\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        # Windows readers may briefly hold a handle without FILE_SHARE_DELETE.
+        deadline = time.monotonic() + min(1.0, _LOCK_TIMEOUT_S)
+        while True:
+            try:
+                os.replace(tmp_path, path)
+                break
+            except OSError as err:
+                if (
+                    getattr(err, "winerror", None) not in (5, 32, 33)
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(_LOCK_POLL_INTERVAL_S)
         _fsync_parent_directory(path)
     except Exception:
         try:
@@ -1054,37 +1118,59 @@ def _backup_corrupted_run_log(path):
     return backup_path
 
 
+@contextmanager
+def _run_log_update(path):
+    try:
+        lock = _acquire_run_log_lock(path)
+        try:
+            yield
+        finally:
+            _release_run_log_lock(lock)
+    except OSError as err:
+        raise RunLogError(f"could not update run log {path}: {err}") from err
+
+
+def _read_for_update(path):
+    try:
+        return load_run_instances([path], require_read=True)
+    except RunLogCorruptionError:
+        recovered = load_run_instances(
+            [path], strict=False, require_read=True
+        )
+        # Preserve the exact original, even if no entry was salvageable.
+        _backup_corrupted_run_log(path)
+        return recovered
+
+
 def _append_json_list(path, entry_json):
     entry = entry_json.strip()
     if not entry:
         return
-    lock = _acquire_run_log_lock(path)
-    try:
+    with _run_log_update(path):
         existing_entries = []
-        if os.path.exists(path) and os.path.getsize(path) > 0:
-            try:
-                instances = load_run_instances([path], strict=True)
-            except RunLogCorruptionError:
-                _backup_corrupted_run_log(path)
-                instances = load_run_instances([path], strict=False)
+        try:
+            size = os.path.getsize(path)
+        except FileNotFoundError:
+            size = 0
+        if size:
+            instances = _read_for_update(path)
             existing_entries = [inst.dump_json() for inst in instances]
         existing_entries.append(entry)
         _write_json_array_atomic(path, existing_entries)
-    finally:
-        _release_run_log_lock(lock)
 
 
 def repair_run_log(path):
-    if not os.path.exists(path):
-        return 0
-    lock = _acquire_run_log_lock(path)
     try:
-        instances = load_run_instances([path], strict=False)
+        os.stat(path)
+    except FileNotFoundError:
+        return 0
+    except OSError as err:
+        raise RunLogError(f"could not inspect run log {path}: {err}") from err
+    with _run_log_update(path):
+        instances = _read_for_update(path)
         _write_json_array_atomic(
             path, [inst.dump_json() for inst in instances]
         )
-    finally:
-        _release_run_log_lock(lock)
     return len(instances)
 
 
@@ -1098,12 +1184,18 @@ def _load_json_fragments(text):
             pos += 1
         if pos >= size:
             break
-        if text[pos] == "]":
+        # Only the recovery parser sees replacement bytes between records.
+        if text[pos] in "]\ufffd":
             pos += 1
             continue
         try:
             value, pos = decoder.raw_decode(text, pos)
         except json.JSONDecodeError:
+            # A truncated array can still hold complete run records. Parse
+            # them individually, retaining normal validation for each one.
+            if text[pos] == "[":
+                pos += 1
+                continue
             break
         values.append(value)
     return values
@@ -1185,13 +1277,23 @@ def list_run_log_paths(hostnames=None, all_hosts=False, run_dir=None):
     return [get_run_log_path(hostname=host, run_dir=base) for host in hosts]
 
 
-def load_run_instances(paths, strict=True):
+def load_run_instances(paths, strict=True, *, require_read=False):
     instances = []
     for path in paths:
         try:
-            with open(path, encoding="utf-8") as handle:
+            errors = "strict" if strict else "replace"
+            with open(path, encoding="utf-8", errors=errors) as handle:
                 text = handle.read()
-        except (FileNotFoundError, OSError):
+        except UnicodeDecodeError as err:
+            raise RunLogCorruptionError(path, str(err)) from err
+        except OSError as err:
+            # History can skip inaccessible hosts. Rewrites must fail closed.
+            if not require_read:
+                continue
+            raise RunLogError(
+                f"could not read run log {path}: {err}"
+            ) from err
+        if require_read and not text.strip():
             continue
         for index, item in enumerate(
             _iter_run_log_items(text, path=path, strict=strict),

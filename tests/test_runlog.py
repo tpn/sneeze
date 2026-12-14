@@ -1,6 +1,5 @@
 import datetime as dt
 import errno
-import fcntl
 import json
 import os
 import threading
@@ -18,6 +17,11 @@ from sneeze.runlog import (
     load_run_instances,
     repair_run_log,
 )
+
+if os.name != "nt":
+    import fcntl
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX lock protocol")
 
 
 def _make_instance(command):
@@ -49,6 +53,105 @@ def _versioned_lock_payload(owner_token, *, pid=None, **values):
         payload["pid"] = pid
     payload.update(values)
     return payload
+
+
+@pytest.mark.parametrize("action", ["append", "repair"])
+def test_update_preserves_unreadable_history(tmp_path, monkeypatch, action):
+    path = tmp_path / "sne-air.json"
+    original = f"[{_make_instance('previous').dump_json()}]".encode()
+    path.write_bytes(original)
+
+    def deny_read(*args, **kwargs):
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr(runlog_module, "open", deny_read, raising=False)
+    with pytest.raises(RunLogError, match="sharing violation"):
+        if action == "append":
+            append_run_instance(_make_instance("next"), "air", str(tmp_path))
+        else:
+            repair_run_log(str(path))
+    assert path.read_bytes() == original
+    assert not (tmp_path / "sne-air.json.lock").exists()
+
+
+def test_history_skips_unreadable_host(tmp_path):
+    path = tmp_path / "valid.json"
+    path.write_text(f"[{_make_instance('ok').dump_json()}]", encoding="utf-8")
+    # Opening a directory as a file fails on both Windows and POSIX.
+    assert [i.command for i in load_run_instances([tmp_path, path])] == ["ok"]
+
+
+@pytest.mark.parametrize("action", ["append", "repair"])
+def test_recover_invalid_utf8(tmp_path, action):
+    path = tmp_path / "sne-air.json"
+    original = (
+        f"[{_make_instance('previous').dump_json()}]".encode() + b"\xff"
+    )
+    path.write_bytes(original)
+    with pytest.raises(RunLogCorruptionError):
+        load_run_instances([path])
+    expected = ["previous"]
+    if action == "append":
+        append_run_instance(_make_instance("next"), "air", str(tmp_path))
+        expected.append("next")
+    else:
+        assert repair_run_log(str(path)) == 1
+    assert (tmp_path / "sne-air.json.corrupt").read_bytes() == original
+    assert [i.command for i in load_run_instances([path])] == expected
+
+
+@pytest.mark.parametrize("action", ["append", "repair"])
+def test_update_recovers_both_sides_of_bad_separator(tmp_path, action):
+    path = tmp_path / "sne-air.json"
+    item = _make_instance("previous").dump_json().encode()
+    original = b"[" + item + b",\xff" + item + b"]"
+    path.write_bytes(original)
+    expected = ["previous", "previous"]
+    if action == "append":
+        append_run_instance(_make_instance("next"), "air", str(tmp_path))
+        expected.append("next")
+    else:
+        assert repair_run_log(str(path)) == 2
+    assert [i.command for i in load_run_instances([path])] == expected
+    assert (tmp_path / "sne-air.json.corrupt").read_bytes() == original
+
+
+@pytest.mark.parametrize("original", [b"[", b"garbage", b"[{}]"])
+def test_update_backs_up_unrecoverable_log(tmp_path, original):
+    path = tmp_path / "sne-air.json"
+    path.write_bytes(original)
+    append_run_instance(_make_instance("next"), "air", str(tmp_path))
+    assert [i.command for i in load_run_instances([path])] == ["next"]
+    assert (tmp_path / "sne-air.json.corrupt").read_bytes() == original
+
+
+def test_repair_salvages_complete_records_in_truncated_array(tmp_path):
+    path = tmp_path / "sne-air.json"
+    path.write_text("[" + _make_instance("ok").dump_json() + ",{")
+    assert repair_run_log(str(path)) == 1
+    assert [i.command for i in load_run_instances([path])] == ["ok"]
+
+
+def test_repair_empty_log_without_corrupt_backup(tmp_path):
+    path = tmp_path / "sne-air.json"
+    path.touch()
+    assert repair_run_log(str(path)) == 0
+    assert not (tmp_path / "sne-air.json.corrupt").exists()
+    assert json.loads(path.read_text()) == []
+
+
+def test_update_preserves_history_on_replace_failure(tmp_path, monkeypatch):
+    path = tmp_path / "sne-air.json"
+    path.write_bytes(b"[]")
+
+    def deny_replace(*args):
+        raise PermissionError("denied replacement")
+
+    monkeypatch.setattr(os, "replace", deny_replace)
+    with pytest.raises(RunLogError, match="denied replacement"):
+        append_run_instance(_make_instance("next"), "air", str(tmp_path))
+    assert path.read_bytes() == b"[]"
+    assert not (tmp_path / "sne-air.json.lock").exists()
 
 
 def test_load_run_instances_reads_valid_json_array(tmp_path):
@@ -115,7 +218,9 @@ def test_append_run_instance_recovers_corrupted_log(tmp_path):
     assert (tmp_path / "sne-air.json.corrupt").read_text(
         encoding="utf-8"
     ) == f"[\n{first}\n] garbage"
-    assert (tmp_path / "sne-air.json.corrupt").stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        mode = (tmp_path / "sne-air.json.corrupt").stat().st_mode
+        assert mode & 0o777 == 0o600
 
 
 def test_append_run_instance_uses_next_corrupt_backup_name(tmp_path):
@@ -192,6 +297,9 @@ def test_append_run_instance_waits_for_legacy_lock_removal(
 
     loaded = load_run_instances([str(path)])
     assert [item.command for item in loaded] == ["run-history"]
+    if os.name == "nt":
+        assert not (tmp_path / "sne-air.json.lock").exists()
+        return
     payload = json.loads(
         (tmp_path / "sne-air.json.lock.v2").read_text(encoding="utf-8")
     )
@@ -238,7 +346,8 @@ def test_append_run_instance_waits_for_live_lock_release(
         "install-plugin",
         "run-history",
     ]
-    assert os.path.exists(str(path) + ".lock.v2")
+    if os.name != "nt":
+        assert os.path.exists(str(path) + ".lock.v2")
     assert not os.path.exists(str(path) + ".lock")
 
 
@@ -265,6 +374,7 @@ def test_append_run_instance_times_out_for_live_lock(
         runlog_module._release_run_log_lock(held_lock)
 
 
+@posix_only
 def test_run_log_lock_uses_kernel_ownership_not_payload_identity(
     tmp_path,
     monkeypatch,
@@ -299,6 +409,7 @@ def test_run_log_lock_uses_kernel_ownership_not_payload_identity(
         os.close(lock_fd)
 
 
+@posix_only
 def test_run_log_lock_is_released_when_owner_process_exits(
     tmp_path,
     monkeypatch,
@@ -316,6 +427,7 @@ def test_run_log_lock_is_released_when_owner_process_exits(
         runlog_module._release_run_log_lock(second_lock)
 
 
+@posix_only
 def test_v2_compatibility_lock_reclaims_reused_pid(tmp_path, monkeypatch):
     path = tmp_path / "sne-air.json"
     lock_path = tmp_path / "sne-air.json.lock"
@@ -340,6 +452,7 @@ def test_v2_compatibility_lock_reclaims_reused_pid(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("stored_namespace_id", (None, "foreign-namespace"))
+@posix_only
 def test_v2_compatibility_lock_requires_matching_pid_namespace(
     tmp_path,
     monkeypatch,
@@ -382,6 +495,7 @@ def test_v2_compatibility_lock_requires_matching_pid_namespace(
     )
 
 
+@posix_only
 def test_v2_compatibility_lock_keeps_live_pid_across_start_id_schemes(
     tmp_path,
     monkeypatch,
@@ -460,6 +574,7 @@ def test_process_start_id_caches_only_the_current_process(monkeypatch):
     runlog_module._cached_self_process_start_id.cache_clear()
 
 
+@posix_only
 def test_dead_local_legacy_run_log_lock_fails_closed_without_provenance(
     tmp_path,
     monkeypatch,
@@ -484,6 +599,7 @@ def test_dead_local_legacy_run_log_lock_fails_closed_without_provenance(
 
 
 @pytest.mark.parametrize("exchange_errno", (errno.ENOSYS, errno.EINVAL))
+@posix_only
 def test_stale_versioned_lock_fails_closed_when_exchange_is_unsupported(
     tmp_path,
     monkeypatch,
@@ -519,6 +635,7 @@ def test_stale_versioned_lock_fails_closed_when_exchange_is_unsupported(
     assert lock_path.stat().st_ino == stale_inode
 
 
+@posix_only
 def test_versioned_lock_adoption_is_serialized_by_v2_flock(
     tmp_path, monkeypatch
 ):
@@ -572,6 +689,7 @@ def test_versioned_lock_adoption_is_serialized_by_v2_flock(
     runlog_module._release_run_log_lock(acquired[1])
 
 
+@posix_only
 def test_versioned_lock_adoption_truncates_longer_payload(
     tmp_path, monkeypatch
 ):
@@ -598,6 +716,7 @@ def test_versioned_lock_adoption_truncates_longer_payload(
         runlog_module._release_run_log_lock(lock)
 
 
+@posix_only
 def test_versioned_lock_adoption_exchange_failure_preserves_canonical_lock(
     tmp_path,
     monkeypatch,
@@ -634,6 +753,7 @@ def test_versioned_lock_adoption_exchange_failure_preserves_canonical_lock(
     runlog_module._release_run_log_lock(lock)
 
 
+@posix_only
 def test_versioned_lock_adoption_validation_failure_preserves_recovery_marker(
     tmp_path,
     monkeypatch,
@@ -680,6 +800,7 @@ def test_versioned_lock_adoption_validation_failure_preserves_recovery_marker(
     assert not parked_path.exists()
 
 
+@posix_only
 def test_versioned_lock_adoption_revalidates_canonical_inode(
     tmp_path,
     monkeypatch,
@@ -725,6 +846,7 @@ def test_versioned_lock_adoption_revalidates_canonical_inode(
     )
 
 
+@posix_only
 def test_versioned_lock_adoption_validation_failure_cleans_parked_lock(
     tmp_path,
     monkeypatch,
@@ -767,6 +889,7 @@ def test_versioned_lock_adoption_validation_failure_cleans_parked_lock(
     assert not lock_path.exists()
 
 
+@posix_only
 def test_versioned_lock_adoption_marks_rollback_before_exchange(
     tmp_path,
     monkeypatch,
@@ -803,6 +926,7 @@ def test_versioned_lock_adoption_marks_rollback_before_exchange(
     assert not list(tmp_path.glob("*.tmp"))
 
 
+@posix_only
 def test_versioned_lock_adoption_restores_after_rollback_exchange_failure(
     tmp_path,
     monkeypatch,
@@ -850,6 +974,7 @@ def test_versioned_lock_adoption_restores_after_rollback_exchange_failure(
     assert not list(tmp_path.glob("*.tmp"))
 
 
+@posix_only
 def test_versioned_lock_adoption_preserves_both_paths_if_rollback_fails(
     tmp_path,
     monkeypatch,
@@ -916,6 +1041,7 @@ def test_versioned_lock_adoption_preserves_both_paths_if_rollback_fails(
     assert not list(tmp_path.glob("*.tmp"))
 
 
+@posix_only
 def test_live_local_legacy_run_log_lock_is_not_reclaimed(
     tmp_path, monkeypatch
 ):
@@ -945,6 +1071,7 @@ def test_live_local_legacy_run_log_lock_is_not_reclaimed(
         json.dumps({"hostname": 42, "pid": "invalid"}).encode("utf-8"),
     ),
 )
+@posix_only
 def test_malformed_legacy_run_log_lock_fails_closed(
     tmp_path,
     monkeypatch,
@@ -966,6 +1093,7 @@ def test_malformed_legacy_run_log_lock_fails_closed(
     assert lock_path.read_bytes() == payload
 
 
+@posix_only
 def test_stale_remote_legacy_run_log_lock_fails_closed(
     tmp_path,
     monkeypatch,
@@ -992,6 +1120,7 @@ def test_stale_remote_legacy_run_log_lock_fails_closed(
         runlog_module._acquire_run_log_lock(str(path))
 
 
+@posix_only
 def test_run_log_lock_rejects_symlink_without_modifying_target(tmp_path):
     path = tmp_path / "sne-air.json"
     target = tmp_path / "target.txt"
@@ -1004,6 +1133,7 @@ def test_run_log_lock_rejects_symlink_without_modifying_target(tmp_path):
     assert target.read_text(encoding="utf-8") == "do not replace"
 
 
+@posix_only
 def test_run_log_lock_rejects_hard_link_without_modifying_target(tmp_path):
     path = tmp_path / "sne-air.json"
     target = tmp_path / "target.txt"
@@ -1017,6 +1147,7 @@ def test_run_log_lock_rejects_hard_link_without_modifying_target(tmp_path):
 
 
 @pytest.mark.parametrize("payload", (b"", b"{not-json"))
+@posix_only
 def test_run_log_lock_recovers_incomplete_v2_metadata(tmp_path, payload):
     path = tmp_path / "sne-air.json"
     flock_path = tmp_path / "sne-air.json.lock.v2"
@@ -1031,6 +1162,7 @@ def test_run_log_lock_recovers_incomplete_v2_metadata(tmp_path, payload):
         runlog_module._release_run_log_lock(lock)
 
 
+@posix_only
 def test_run_log_lock_retries_unlinked_descriptor(tmp_path):
     flock_path = tmp_path / "sne-air.json.lock.v2"
     old_fd = os.open(flock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -1046,6 +1178,7 @@ def test_run_log_lock_retries_unlinked_descriptor(tmp_path):
         os.close(new_fd)
 
 
+@posix_only
 def test_run_log_lock_unlink_race_is_a_retry(tmp_path, monkeypatch):
     lock_path = tmp_path / "sne-air.json.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -1062,6 +1195,7 @@ def test_run_log_lock_unlink_race_is_a_retry(tmp_path, monkeypatch):
         os.close(fd)
 
 
+@posix_only
 def test_run_log_compatibility_lock_exists_only_while_held(tmp_path):
     path = tmp_path / "sne-air.json"
     lock_path = tmp_path / "sne-air.json.lock"
@@ -1074,6 +1208,7 @@ def test_run_log_compatibility_lock_exists_only_while_held(tmp_path):
     assert (tmp_path / "sne-air.json.lock.v2").exists()
 
 
+@posix_only
 def test_run_log_lock_recovers_interrupted_compatibility_link(
     tmp_path,
     monkeypatch,
@@ -1101,6 +1236,7 @@ def test_run_log_lock_recovers_interrupted_compatibility_link(
     assert not lock_path.exists()
 
 
+@posix_only
 def test_live_compatibility_publication_window_waits(tmp_path, monkeypatch):
     path = tmp_path / "sne-air.json"
     lock_path = tmp_path / "sne-air.json.lock"
@@ -1130,6 +1266,7 @@ def test_live_compatibility_publication_window_waits(tmp_path, monkeypatch):
     assert not lock_path.exists()
 
 
+@posix_only
 def test_remote_v2_compatibility_lock_fails_closed(tmp_path, monkeypatch):
     path = tmp_path / "sne-air.json"
     lock_path = tmp_path / "sne-air.json.lock"
@@ -1147,6 +1284,7 @@ def test_remote_v2_compatibility_lock_fails_closed(tmp_path, monkeypatch):
     assert lock_path.exists()
 
 
+@posix_only
 def test_live_v2_owner_survives_flock_path_replacement(
     tmp_path,
     monkeypatch,
@@ -1170,6 +1308,7 @@ def test_live_v2_owner_survives_flock_path_replacement(
         runlog_module._release_run_log_lock(first_lock)
 
 
+@posix_only
 def test_run_log_lock_retries_flock_reopen_race(tmp_path, monkeypatch):
     lock_path = tmp_path / "sne-air.json.lock.v2"
     calls = 0
@@ -1187,6 +1326,7 @@ def test_run_log_lock_retries_flock_reopen_race(tmp_path, monkeypatch):
     assert calls == 2
 
 
+@posix_only
 def test_run_log_lock_retries_compatibility_reopen_race(
     tmp_path,
     monkeypatch,
@@ -1214,6 +1354,7 @@ def test_run_log_lock_retries_compatibility_reopen_race(
     assert calls == 2
 
 
+@posix_only
 def test_run_log_compatibility_lock_rejects_fifo_without_blocking(tmp_path):
     path = tmp_path / "sne-air.json"
     lock_path = tmp_path / "sne-air.json.lock"
@@ -1223,6 +1364,7 @@ def test_run_log_compatibility_lock_rejects_fifo_without_blocking(tmp_path):
         runlog_module._acquire_run_log_lock(str(path))
 
 
+@posix_only
 def test_run_log_primary_lock_rejects_fifo_without_blocking(tmp_path):
     path = tmp_path / "sne-air.json"
     os.mkfifo(tmp_path / "sne-air.json.lock.v2")
@@ -1231,6 +1373,7 @@ def test_run_log_primary_lock_rejects_fifo_without_blocking(tmp_path):
         runlog_module._acquire_run_log_lock(str(path))
 
 
+@posix_only
 def test_run_log_atomic_writer_fsyncs_parent_directory(tmp_path, monkeypatch):
     path = tmp_path / "sne-air.json"
     calls = []
@@ -1252,6 +1395,7 @@ def test_run_log_atomic_writer_fsyncs_parent_directory(tmp_path, monkeypatch):
     assert json.loads(path.read_text(encoding="utf-8")) == [{"ok": True}]
 
 
+@posix_only
 def test_run_log_lock_reports_unsupported_platform_at_use(
     tmp_path,
     monkeypatch,
@@ -1262,6 +1406,7 @@ def test_run_log_lock_reports_unsupported_platform_at_use(
         runlog_module._acquire_run_log_lock(str(tmp_path / "sne-air.json"))
 
 
+@posix_only
 def test_exchange_paths_uses_macos_renamex_np_fallback(monkeypatch):
     calls = []
 
@@ -1289,6 +1434,7 @@ def test_exchange_paths_uses_macos_renamex_np_fallback(monkeypatch):
     assert calls == [(b"/tmp/old", b"/tmp/new", 2)]
 
 
+@posix_only
 def test_exchange_paths_uses_raw_linux_syscall_without_wrapper(monkeypatch):
     calls = []
 
@@ -1322,6 +1468,7 @@ def test_exchange_paths_uses_raw_linux_syscall_without_wrapper(monkeypatch):
     ]
 
 
+@posix_only
 def test_run_log_timeout_closes_descriptor_once(tmp_path, monkeypatch):
     path = tmp_path / "sne-air.json"
     fd = os.open(tmp_path / "owned-lock", os.O_CREAT | os.O_RDWR, 0o600)
@@ -1349,6 +1496,7 @@ def test_run_log_timeout_closes_descriptor_once(tmp_path, monkeypatch):
     assert close_count == 1
 
 
+@posix_only
 def test_compatibility_link_cleanup_removes_installed_lock(
     tmp_path,
     monkeypatch,
